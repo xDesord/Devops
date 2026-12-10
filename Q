@@ -1,0 +1,241 @@
+Отчет по заданию 2.1: Анализ логов Nginx и оповещение в Telegram
+
+ 1. Используемые библиотеки и их функции
+
+В скрипте используются три библиотеки:
+
+ `re` (Regular Expressions) — стандартная библиотека Python
+Предоставляет инструменты для работы с регулярными выражениями.
+- **`re.findall(pattern, string)`** — возвращает список всех неперекрывающихся совпадений с шаблоном в строке. В скрипте используется для извлечения IP-адресов, за которыми следует код ответа `404`:
+  ```python
+  r'(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}).*?" 404'
+  ```
+  - `\d{1,3}\.` ×4 — грубый шаблон IPv4-адреса (четыре числа от 0 до 999, разделённые точками);
+  - `.*?` — ленивое совпадение любых символов до первой кавычки с пробелом;
+  - `" 404` — признак того, что в строке лога код ответа — 404.
+- Другие полезные функции модуля: `re.search`, `re.match`, `re.compile`, `re.sub`.
+
+ `collections.Counter` — стандартная библиотека Python
+Класс-наследник `dict` для подсчёта хешируемых объектов.
+- **`Counter(iterable)`** — создаёт словарь, где ключ — элемент, значение — количество его вхождений.
+- **`.items()`** — возвращает пары `(элемент, количество)` для итерации.
+- **`.most_common(n)`** — возвращает n самых частых элементов (в скрипте не используется, но было бы удобно).
+
+В скрипте `Counter(ips)` подсчитывает, сколько раз каждый IP встретился среди строк с кодом 404.
+
+ `requests` — сторонняя библиотека (HTTP-клиент)
+Упрощает работу с HTTP-запросами.
+- **`requests.post(url, json=payload)`** — выполняет POST-запрос. Параметр `json=` автоматически сериализует словарь в JSON и устанавливает заголовок `Content-Type: application/json`.
+- Другие функции: `requests.get`, `requests.put`, `requests.Session`, таймауты, обработка ошибок через `raise_for_status()`.
+
+>  **Замечание по коду:** URL для Telegram API указан неверно. Правильный адрес — `https://api.telegram.org/bot<TOKEN>/sendMessage`, а не `https://telegram.org...`. Кроме того, в скрипте нет `try/except` вокруг `open()` и `requests.post()` — при отсутствии файла или сети скрипт упадёт.
+ 2. Необходимое окружение 
+
+Чтобы скрипт заработал, нужно обеспечить:
+
+1. **Python 3.6+** (используются f-strings).
+2. **Установленная библиотека `requests`**:
+   ```bash
+   pip install requests
+   ```
+   `re` и `collections` входят в стандартную библиотеку.
+3. **Файл лога Nginx** по пути `/var/log/nginx/access.log`:
+   - он должен существовать и быть читаемым для пользователя, от которого запускается скрипт (обычно нужны права `sudo` или членство в группе `adm`);
+   - формат лога — стандартный `combined` (IP, время, запрос, статус, размер, referer, user-agent).
+4. **Действующий Telegram-бот и chat_id**:
+   - создать бота через [@BotFather](https://t.me/BotFather) и получить токен;
+   - получить `chat_id` (например, через `getUpdates` после отправки сообщения боту, или через [@userinfobot](https://t.me/userinfobot));
+   - бот должен иметь возможность писать в указанный чат (пользователь должен нажать `/start`).
+5. **Сетевой доступ** к `api.telegram.org` (HTTPS, порт 443) — на сервере не должно быть блокирующего firewall/прокси.
+6. **Права на запись/чтение** в рабочей директории (если планируется логирование работы скрипта).
+7. **Настройка cron / systemd timer** — для регулярного запуска (например, раз в 10 минут):
+   ```cron
+   */10 * * * * /usr/bin/python3 /opt/scripts/nginx_watch.py
+   ```
+
+---
+
+ 3. Модифицированный скрипт 
+
+Ниже — рабочая версия, которая:
+- исправляет ошибку в URL Telegram API;
+- безопасно читает лог (с обработкой исключений);
+- использует более точный regex для формата `combined`;
+- выносит параметры в переменные окружения (не хранит токен в коде);
+- отправляет сводку в Telegram, а если токен не задан — просто печатает отчёт в stdout (что позволяет протестировать скрипт без бота);
+- поддерживает настраиваемый порог и код ошибки (по умолчанию 404, но можно указать 403 или 500).
+
+ `nginx_watch.py`
+
+```python
+!/usr/bin/env python3
+"""
+Анализ access.log Nginx: поиск IP с аномальным количеством ошибок
+и отправка уведомления в Telegram.
+
+Запуск:
+    python3 nginx_watch.py
+    python3 nginx_watch.py --log /var/log/nginx/access.log --code 404 --threshold 50
+"""
+import argparse
+import os
+import re
+import sys
+from collections import Counter
+
+import requests
+
+ ---------- Настройки по умолчанию ----------
+DEFAULT_LOG = os.environ.get("NGINX_LOG", "/var/log/nginx/access.log")
+TELEGRAM_TOKEN = os.environ.get("TG_TOKEN", "")
+CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+DEFAULT_CODE = 404
+DEFAULT_THRESHOLD = 50
+
+ Формат combined:
+ 127.0.0.1 - - [10/Dec/2026:12:00:00 +0300] "GET / HTTP/1.1" 404 153 "-" "curl/8.0"
+LOG_RE = re.compile(
+    r'^(?P<ip>\d{1,3}(?:\.\d{1,3}){3})\s+'      # IP
+    r'\S+\s+\S+\s+'                              # ident, user
+    r'\[[^\]]+\]\s+'                             # [time]
+    r'"[^"]*"\s+'                                # "request"
+    r'(?P<code>\d{3})\s+'                        # status
+    r'\S+'                                       # bytes
+)
+
+
+def parse_log(path: str, code: int) -> Counter:
+    """Читает лог и возвращает Counter{ip: количество строк с нужным кодом}."""
+    counter = Counter()
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                m = LOG_RE.match(line)
+                if m and int(m.group("code")) == code:
+                    counter[m.group("ip")] += 1
+    except FileNotFoundError:
+        print(f"[!] Файл не найден: {path}", file=sys.stderr)
+        sys.exit(1)
+    except PermissionError:
+        print(f"[!] Нет прав на чтение: {path}. Запустите через sudo.", file=sys.stderr)
+        sys.exit(1)
+    return counter
+
+
+def build_report(counter: Counter, code: int, threshold: int) -> str:
+    """Формирует текстовый отчёт по подозрительным IP."""
+    suspicious = [(ip, c) for ip, c in counter.items() if c > threshold]
+    suspicious.sort(key=lambda x: x[1], reverse=True)
+
+    if not suspicious:
+        return f"Аномалий не обнаружено (порог: >{threshold} ответов {code})."
+
+    lines = [f" Подозрительная активность (код {code}):"]
+    for ip, count in suspicious:
+        lines.append(f"• {ip} — {count} ответов {code}")
+    return "\n".join(lines)
+
+
+def send_telegram(text: str) -> bool:
+    """Отправляет сообщение в Telegram. Возвращает True при успехе."""
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        print("[i] TG_TOKEN/TG_CHAT_ID не заданы — сообщение не отправлено.")
+        print("---- Текст сообщения ----")
+        print(text)
+        print("-------------------------")
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    try:
+        r = requests.post(
+            url,
+            json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        return True
+    except requests.RequestException as e:
+        print(f"[!] Ошибка отправки в Telegram: {e}", file=sys.stderr)
+        return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Nginx log analyzer → Telegram")
+    parser.add_argument("--log", default=DEFAULT_LOG, help="путь к access.log")
+    parser.add_argument("--code", type=int, default=DEFAULT_CODE, help="код ответа (по умолчанию 404)")
+    parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD,
+                        help="порог количества ответов на IP (по умолчанию 50)")
+    args = parser.parse_args()
+
+    counter = parse_log(args.log, args.code)
+    report = build_report(counter, args.code, args.threshold)
+
+    print(report)
+    if not report.startswith("Аномалий"):
+        send_telegram(report)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+ Как проверить скрипт (без реального Nginx и Telegram)
+
+1. Создать тестовый лог `test_access.log`:
+   ```bash
+   for i in $(seq 1 60); do
+     echo '192.168.1.10 - - [10/Dec/2026:12:00:00 +0300] "GET /admin.php HTTP/1.1" 404 153 "-" "Nikto"' >> test_access.log
+   done
+   echo '10.0.0.5 - - [10/Dec/2026:12:01:00 +0300] "GET / HTTP/1.1" 200 512 "-" "Mozilla"' >> test_access.log
+   ```
+2. Запустить анализ:
+   ```bash
+   python3 nginx_watch.py --log test_access.log --code 404 --threshold 50
+   ```
+   Ожидаемый вывод:
+   ```
+   Подозрительная активность (код 404):
+   • 192.168.1.10 — 60 ответов 404
+   [i] TG_TOKEN/TG_CHAT_ID не заданы — сообщение не отправлено.
+   ...
+   ```
+3. Проверить отправку в Telegram:
+   ```bash
+   export TG_TOKEN="123456:ABC-DEF..."
+   export TG_CHAT_ID="123456789"
+   python3 nginx_watch.py --log test_access.log
+   ```
+   В чат придёт сообщение с перечнем IP.
+
+ Что изменено по сравнению с исходником
+
+| Было | Стало |
+|---|---|
+| Неверный URL `https://telegram.org...` | Корректный `https://api.telegram.org/bot<TOKEN>/sendMessage` |
+| Токен и chat_id в коде | Читаются из переменных окружения |
+| `re.findall` по всему файлу (грузит память) | Построчное чтение + `re.compile` (потоковая обработка больших логов) |
+| Жёстко задан код 404 и порог 50 | Параметры `--code` и `--threshold` |
+| Нет обработки ошибок | `try/except` для файла и HTTP, `raise_for_status()`, таймаут |
+| Нет возможности запуска без Telegram | При отсутствии токена печатает отчёт в stdout |
+| Один IP = одно сообщение (спам) | Одно сводное сообщение по всем подозрительным IP |
+
+ Размещение отчета на GitHub (краткая инструкция)
+
+1. Создать репозиторий, например `nginx-log-watch`.
+2. Положить в него:
+   - `README.md` — этот отчёт;
+   - `nginx_watch.py` — модифицированный скрипт;
+   - `test_access.log` — тестовый лог;
+   - `.gitignore` — исключить `.env`, `*.log`, `__pycache__/`.
+3. Закоммитить и запушить:
+   bash
+   git init
+   git add .
+   git commit -m "Add nginx log analyzer with Telegram alerts"
+   git branch -M main
+   git remote add origin https://github.com/<user>/nginx-log-watch.git
+   git push -u origin main
+   
+4. Включить GitHub Pages (Settings → Pages → Branch: `main`, folder `/root`), чтобы отчёт был доступен как страница: `https://<user>.github.io/nginx-log-watch/`.
+
+Итог:скрипт после модификации безопасно читает лог потоково, корректно обращается к Telegram API, гибко настраивается через CLI/переменные окружения и может быть протестирован без реального сервера Nginx и бота.
