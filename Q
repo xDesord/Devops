@@ -4,7 +4,8 @@ import requests
 
 # --- Конфигурация ---
 LOG_FILE = "/home/user/beget_access.log"  # путь к логу Beget
-TELEGRAM_TOKEN = "9169603723:AAFrn5xW1praQoPyH9s9xe-231m14GwbqMo"
+TELEGRAM_TOKEN = "ш
+"
 CHAT_ID = "1209629941"
 
 # Пороги для срабатывания
